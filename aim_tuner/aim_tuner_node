@@ -5,35 +5,91 @@
 import random
 import rclpy
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
-from rclpy,callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from aim_tuner.action import AimSession
+from aim_tuner.msg import AimShot
 from aim_logic import World, TargetState, ShotPoint, generate_target, evaluate_shot
 
 
 class AimTunerNode(Node):
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__("aim_tuner")
-        self._cb_group = ReentrantCallbackGroup()
 
-        self._action_server = ActionServer(
+        self.cb_group = ReentrantCallbackGroup()
+        self.state_lock = threading.Lock()
+        self.session_active = False
+        self.results = []
+        self.active_targets = {}
+        self.remaining_times = {}
+
+        self.action_server = ActionServer(
             self,
             AimSession,
             "aim_session",
             execute_callback=self.execute_callback,
             goal_callback=self.goal_callback,
             cancel_callback=self.cancel_callback,
-            callback_group=self._cb_group,
+            callback_group=self.cb_group,
         )
 
         self.world = World(
             width = 400,
             high = 400,
             radius = 5,
-            rand_x = random.uniform(0,1),
-            rand_y = random.uniform(0,1),
-            rand_r = random.uniform(0,1),
+            rand_x = 0.5,
+            rand_y = 0.5,
+            rand_r = 0.5,
         )
 
+        self.shot_sub = self.create_subscription(
+            AimShot,
+            "aim_shot",
+            self.shot_callback,
+            10,
+            callback_group=self.cb_group,
+        )
+
+
+    def goal_callback(self, goal_request):
+        return GoalResponse.ACCEPT
+
+
+    def cancel_callback(self, goal_handle):
+        return CancelResponse.ACCEPT
+
+
+    def shot_callback(self, msg):
+        with self.state_lock:
+            if not self.session_active or not self.active_targets:
+                return
+
+            target_id = getattr(msg, "target_id", None)
+            if target_id is None or target_id not in self.active_targets:
+                target_id = next(iter(self.active_targets))
+
+            target = self.active_targets.pop(target_id)
+            remaining_time = self.remaining_times.pop(target_id, 0.0)
+
+        shot_point = ShotPoint(
+            x = msg.x,
+            y = msg.y,
+        )
+
+        shot_result = evaluate_shot(target, shot_point, remaining_time)
+
+        with self.state_lock:
+            self.results.append(shot_result)
+
+        self.get_logger().info(f"Shot evaluated: target_id={target_id}, result={shot_result}")
+
+    async def execute_callback(self, goal_handle):
+        self.results = []
+        self.active_targets: dict[int, TargetState] = {}
+        self.remaining_times: dict[int, float] = {}
+        target_count = goal_handle.request.target_count or 10
+        goal_handle.succeed()
+        result = AimSession.Result()
+        return result
 
